@@ -3,8 +3,9 @@ services:
     build: .
     restart: unless-stopped
     stop_grace_period: 30s
+    network_mode: bridge
     ports:
-      - "${DOCKER_BIND_HOST:-127.0.0.1}:${DOCKER_PORT:-8080}:8080"
+      - "${DOCKER_BIND_HOST:-0.0.0.0}:${DOCKER_PORT:-8080}:8080"
     environment:
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
@@ -14,10 +15,6 @@ services:
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
     volumes:
       - app_data:/data
-    networks:
-      default:
-        aliases:
-          - xiaomiev-cf
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r => { if (!r.ok) process.exitCode = 1 }).catch(() => { process.exitCode = 1 })"]
       interval: 30s
@@ -27,8 +24,3 @@ services:
 
 volumes:
   app_data:
-
-networks:
-  default:
-    name: ${DOCKER_NETWORK_NAME:-${COMPOSE_PROJECT_NAME}_default}
-    external: ${DOCKER_NETWORK_EXTERNAL:-false}

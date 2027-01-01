@@ -51,34 +51,17 @@ docker compose up -d --build
 docker compose ps
 ```
 
-打开 [http://localhost:8080](http://localhost:8080) 登录。服务状态可通过 `GET /healthz` 检查，日志可用 `docker compose logs -f app` 查看。容器包含 Node.js 24、静态页面和 SQLite，启动时自动初始化数据库，每小时整点执行同步。首次使用时按下方步骤绑定小米账号。
+容器接入 Docker 内置 `bridge`，默认将服务发布到宿主机的 `0.0.0.0:8080`。在宿主机上可以打开 [http://localhost:8080](http://localhost:8080) 登录。服务状态可通过 `GET /healthz` 检查，日志可用 `docker compose logs -f app` 查看。容器包含 Node.js 24、静态页面和 SQLite，启动时自动初始化数据库，每小时整点执行同步。首次使用时按下方步骤绑定小米账号。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `DOCKER_BIND_HOST` | `127.0.0.1` | 宿主机监听地址。需要其他机器访问时，可接入 HTTPS 反向代理，或按部署拓扑调整此地址。 |
+| `DOCKER_BIND_HOST` | `0.0.0.0` | 宿主机监听地址。仅从宿主机访问时可设为 `127.0.0.1`。 |
 | `DOCKER_PORT` | `8080` | 宿主机端口。 |
 | `COOKIE_SECURE` | `true` | HTTPS 部署保留默认值。若在可信内网从其他机器直接通过 HTTP 访问，须显式设为 `false`。 |
 
 数据库保存在 `app_data` 命名卷的 `/data/xiaomiev.sqlite`。更新代码后重新执行 `docker compose up -d --build`，会继续使用同一个数据卷。保留原 `AUTH_SECRET`，以便继续解密已绑定的小米凭据。`docker compose down -v` 会删除数据卷；日常停服务使用 `docker compose down`。为避免多个实例同时推进同步游标，请保持一个应用副本。
 
 从 Cloudflare 迁移时，可先在旧实例的「设置 → 备份与数据」导出，再在 Docker 实例导入行程等原始记录，并重新绑定小米账号。管理账号和同步设置可在新实例中重新配置。
-
-#### 接入已有 Docker 网络
-
-在部署服务器上用 `docker network ls` 找到网络名，在项目的 `.env` 中添加以下两项：
-
-```dotenv
-DOCKER_NETWORK_EXTERNAL=true
-DOCKER_NETWORK_NAME=你的网络名
-```
-
-在项目根目录应用配置：
-
-```bash
-docker compose up -d
-```
-
-如果同一网络里有反向代理容器，后端地址填 `http://xiaomiev-cf:8080`。可在服务器上用 `docker network inspect 你的网络名` 确认项目容器已经接入。
 
 ### Cloudflare 前置条件
 
