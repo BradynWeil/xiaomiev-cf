@@ -7,12 +7,11 @@
 > - **百度网盘**：<https://pan.baidu.com/s/1G3rzeM7zEBjMicUlNl0njA?pwd=79ix>（提取码 `79ix`）
 > - **阿里云盘**：<https://www.alipan.com/s/k54USKM9mTT>（提取码 `459m`）
 
-个人自用的小米汽车数据台账，部署在 **Cloudflare Workers 免费档**（Static Assets + D1 + Cron），采用独立实现的前后端代码与自有视觉风格。功能设计参考了开源项目 [xiaomiev-mate](https://github.com/Ponyix/xiaomiev-mate)，详见 [参考项目](#参考项目)。
+个人自用的小米汽车数据台账，支持 **Docker Compose 自托管**和 **Cloudflare Workers 免费档**。功能设计参考了开源项目 [xiaomiev-mate](https://github.com/Ponyix/xiaomiev-mate)，详见 [参考项目](#参考项目)。
 
-- **无服务器**：无需自购服务器或数据库，Workers 免费额度即可运行。
-- **原始格式留档**：小米接口返回的每个对象存为 D1 一行 `raw_json`，不裁剪字段，可随时重算统计。
-- **自动补齐历史**：Cron 每小时按游标分批推进同步，逐条去重（UPSERT），贴合免费档 10ms CPU 限制。
-- **凭据加密**：小米登录凭据经 AES-GCM 加密后存入 D1，密钥来自 Worker Secret；任何令牌、密码、账号信息均不入库。
+- **原始格式留档**：小米接口返回的每个对象存为一行 `raw_json`，保留全部字段，可随时重算统计。
+- **自动补齐历史**：每小时按游标分批推进同步，逐条去重（UPSERT）。
+- **凭据加密**：小米登录凭据经 AES-GCM 加密后存储，密钥由部署配置提供。
 
 > 接口与字段说明见 **[docs/XIAOMI_API.md](docs/XIAOMI_API.md)**。
 
@@ -41,13 +40,36 @@
 
 ## 部署
 
-### 前置条件
+### Docker Compose
+
+安装 Docker 和 Compose v2，在项目根目录将 `.env.example` 复制为 `.env`（PowerShell 用 `Copy-Item .env.example .env`），填写 `ADMIN_PASSWORD` 和 `AUTH_SECRET`。可用 `openssl rand -hex 32` 生成密钥，用户名默认是 `admin`。密码含 `$` 或 `#` 时，可在 `.env` 中用单引号包住密码。
+
+```bash
+cp .env.example .env
+# 编辑 .env 后启动
+docker compose up -d --build
+docker compose ps
+```
+
+打开 [http://localhost:8080](http://localhost:8080) 登录。服务状态可通过 `GET /healthz` 检查，日志可用 `docker compose logs -f app` 查看。容器包含 Node.js 24、静态页面和 SQLite，启动时自动初始化数据库，每小时整点执行同步。首次使用时按下方步骤绑定小米账号。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `DOCKER_BIND_HOST` | `127.0.0.1` | 宿主机监听地址。需要其他机器访问时，可接入 HTTPS 反向代理，或按部署拓扑调整此地址。 |
+| `DOCKER_PORT` | `8080` | 宿主机端口。 |
+| `COOKIE_SECURE` | `true` | HTTPS 部署保留默认值。若在可信内网从其他机器直接通过 HTTP 访问，须显式设为 `false`。 |
+
+数据库保存在 `app_data` 命名卷的 `/data/xiaomiev.sqlite`。更新代码后重新执行 `docker compose up -d --build`，会继续使用同一个数据卷。保留原 `AUTH_SECRET`，以便继续解密已绑定的小米凭据。`docker compose down -v` 会删除数据卷；日常停服务使用 `docker compose down`。为避免多个实例同时推进同步游标，请保持一个应用副本。
+
+从 Cloudflare 迁移时，可先在旧实例的「设置 → 备份与数据」导出，再在 Docker 实例导入行程等原始记录，并重新绑定小米账号。管理账号和同步设置可在新实例中重新配置。
+
+### Cloudflare 前置条件
 
 - 一个 Cloudflare 账号（免费套餐即可），已开通 Workers 与 D1。
 - 本地安装 **Node.js 20+**，可使用 `npx wrangler` 或全局安装 `wrangler`。
 - 一个用于登录管理后台的密码；`AUTH_SECRET` 用 `openssl rand -hex 32` 生成。
 
-### 方式一：一键脚本（推荐）
+### Cloudflare 方式一：一键脚本
 
 脚本会自动创建 D1、建表、写入 Secrets 并部署，所有凭据只通过环境变量传入，不落盘、不入库。
 
@@ -73,7 +95,7 @@ bash scripts/deploy.sh
 | `ADMIN_USERNAME` | 管理后台用户名，默认 `admin` |
 | `AMAP_KEY` / `AMAP_SECURITY_CODE` | 可选，高德 JS API 2.0 的 Key 与安全密钥；不设置则使用免 Key 高德瓦片 |
 
-### 方式二：手动使用 Wrangler 部署
+### Cloudflare 方式二：手动使用 Wrangler 部署
 
 ```bash
 # 1. 登录 Cloudflare（或在环境中提供 CLOUDFLARE_API_TOKEN）
@@ -106,7 +128,7 @@ npx wrangler deploy
 3. 回到总览点击「同步」，等待 Cron 或手动同步逐步补齐历史数据；行程详情与轨迹会按游标自后续同步补齐。
 4. 如不再使用，可在设置页退出登录或重置小米绑定。
 
-### 忘记管理密码
+### Cloudflare 管理密码重置
 
 无需旧密码，也不经过公网登录接口，直接用部署时的 Cloudflare API Token 重置：
 
@@ -121,7 +143,7 @@ CLOUDFLARE_API_TOKEN="<令牌>" AUTH_SECRET="<部署时的 AUTH_SECRET>" \
 
 重置后旧会话立即失效；小米账号绑定与已入库数据不受影响。
 
-### 免费档说明
+### Cloudflare 免费档说明
 
 - **CPU 限制**：每次同步按游标分步推进，单次最多约 6 个子请求，避免超过 Workers Free 10ms CPU 限制。
 - **存储**：全部原始数据逐条存 D1（免费档 5GB），不依赖 R2。
@@ -140,18 +162,22 @@ xiaomiev-cf/
 │   ├── map.js               # Leaflet / 高德地图适配层
 │   ├── styles.css
 │   └── vendor/              # 自托管 Leaflet、车模图片与 zip.js（备份压缩/加密）
-├── schema/001_init.sql      # D1 表结构
+├── schema/001_init.sql      # D1 与 SQLite 共用表结构
 ├── scripts/
 │   ├── deploy.sh            # 一键部署
 │   └── reset-password.sh    # 忘记密码重置
 ├── src/
 │   ├── index.js             # Worker 路由与 API
+│   ├── server.mjs           # Docker HTTP 服务与定时任务
+│   ├── sqlite.mjs           # SQLite 适配层
 │   ├── xiaomi.js            # 扫码登录与 ICCC 请求
 │   ├── sync.js              # 游标同步引擎
 │   ├── store.js             # D1 读写与原始记录映射
 │   ├── constants.js         # 接口清单与车况 iid 字典
 │   └── crypto.js            # 凭据加密与摘要
 ├── .env.example             # 环境变量说明
+├── Dockerfile               # Docker 镜像
+├── compose.yaml             # Docker Compose 部署配置
 ├── wrangler.toml            # Workers / D1 / Cron 配置
 ├── LICENSE
 └── README.md

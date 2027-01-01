@@ -13,6 +13,7 @@ secrets/
 xiaomi_auth.json
 
 # 本地数据与依赖
+data/
 *.sqlite
 *.db
 *.log

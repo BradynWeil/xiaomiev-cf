@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!src/
+!src/**
+!schema/
+!schema/**
+!public/
+!public/**

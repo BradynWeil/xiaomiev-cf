@@ -19,8 +19,24 @@ async function authed(request, env) {
   return verifySession(env.AUTH_SECRET, m?.[1] || '');
 }
 
-const clearCookie = () => `${SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
-const setCookie = token => `${SESSION_COOKIE}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800`;
+function sessionCookie(env, token, maxAge) {
+  const secure = env.COOKIE_SECURE === 'false' ? '' : '; Secure';
+  return `${SESSION_COOKIE}=${token}; HttpOnly${secure}; SameSite=Lax; Path=/; Max-Age=${maxAge}`;
+}
+
+const runningSyncs = new WeakMap();
+
+function syncBatch(env) {
+  const active = runningSyncs.get(env);
+  if (active) return active;
+  const batch = (async () => {
+    let cursor;
+    for (let i = 0; i < 4; i++) cursor = await syncStep(env, i > 0);
+    return cursor;
+  })().finally(() => runningSyncs.delete(env));
+  runningSyncs.set(env, batch);
+  return batch;
+}
 
 // 管理账号：用户名来自 D1 settings.admin_username 或 Secret ADMIN_USERNAME（默认 admin）
 // 密码摘要 = SHA256(AUTH_SECRET + ':' + 用户名 + ':' + 明文)，永不存明文
@@ -52,11 +68,11 @@ async function handleApi(request, env, url) {
     if (!env.AUTH_SECRET || !(await checkCredentials(env, username ?? 'admin', password))) return err('用户名或密码错误', 401);
     const token = await signSession(env.AUTH_SECRET);
     return new Response(JSON.stringify({ ok: true, username: await getAdminUser(env) }), {
-      headers: { 'Content-Type': 'application/json', 'Set-Cookie': setCookie(token) },
+      headers: { 'Content-Type': 'application/json', 'Set-Cookie': sessionCookie(env, token, 604800) },
     });
   }
   if (path === '/api/logout') {
-    return new Response(JSON.stringify({ ok: true }), { headers: { 'Set-Cookie': clearCookie() } });
+    return new Response(JSON.stringify({ ok: true }), { headers: { 'Set-Cookie': sessionCookie(env, '', 0) } });
   }
   if (path === '/api/session') return json({ ok: await authed(request, env) });
   if (!(await authed(request, env))) return err('未登录', 401);
@@ -242,7 +258,7 @@ async function handleApi(request, env, url) {
       "INSERT INTO settings (key, value, updated_at) VALUES ('password_hash', ?, ?), ('admin_username', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
     ).bind(hash, ts, nextUser, ts).run();
     return new Response(JSON.stringify({ ok: true, username: nextUser }), {
-      headers: { 'Content-Type': 'application/json', 'Set-Cookie': clearCookie() },
+      headers: { 'Content-Type': 'application/json', 'Set-Cookie': sessionCookie(env, '', 0) },
     });
   }
 
@@ -356,9 +372,7 @@ async function handleApi(request, env, url) {
 
   // 同步（手动触发，分步推进，控制单次 CPU 与子请求）
   if (path === '/api/sync' && request.method === 'POST') {
-    let last;
-    for (let i = 0; i < 4; i++) last = await syncStep(env, i > 0);
-    return json({ ok: true, cursor: last });
+    return json({ ok: true, cursor: await syncBatch(env) });
   }
 
   // 原始记录查询（分页，返回小米原格式 JSON）
@@ -584,10 +598,6 @@ export default {
 
   // Cron：自动批量补拉缺失历史（每次推进有限步）
   async scheduled(event, env, ctx) {
-    ctx.waitUntil((async () => {
-      for (let i = 0; i < 4; i++) {
-        try { await syncStep(env, i > 0); } catch (e) { break; }
-      }
-    })());
+    ctx.waitUntil(syncBatch(env).catch(() => {}));
   },
 };
