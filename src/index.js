@@ -4,7 +4,7 @@ import {
   loadAuth, saveAuth, savePendingAuth, loadPendingAuth, clearPendingAuth,
   getState, setState, rebuildVehicles,
 } from './store.js';
-import { syncStep } from './sync.js';
+import { MANUAL_SYNC_PHASES, syncStep } from './sync.js';
 import { signSession, verifySession, sha256Hex } from './crypto.js';
 
 const SESSION_COOKIE = 'evv_session';
@@ -26,15 +26,21 @@ function sessionCookie(env, token, maxAge) {
 
 const runningSyncs = new WeakMap();
 
-function syncBatch(env) {
-  const active = runningSyncs.get(env);
+function syncBatch(env, scope = null) {
+  let runs = runningSyncs.get(env);
+  if (!runs) {
+    runs = new Map();
+    runningSyncs.set(env, runs);
+  }
+  const active = runs.get(scope);
   if (active) return active;
   const batch = (async () => {
+    if (scope) return syncStep(env, true, scope);
     let cursor;
     for (let i = 0; i < 4; i++) cursor = await syncStep(env, i > 0);
     return cursor;
-  })().finally(() => runningSyncs.delete(env));
-  runningSyncs.set(env, batch);
+  })().finally(() => runs.delete(scope));
+  runs.set(scope, batch);
   return batch;
 }
 
@@ -373,6 +379,12 @@ async function handleApi(request, env, url) {
   // 同步（手动触发，分步推进，控制单次 CPU 与子请求）
   if (path === '/api/sync' && request.method === 'POST') {
     return json({ ok: true, cursor: await syncBatch(env) });
+  }
+  if (path.startsWith('/api/sync/') && request.method === 'POST') {
+    const scope = path.slice('/api/sync/'.length);
+    if (!Object.hasOwn(MANUAL_SYNC_PHASES, scope)) return err('未知的同步项目');
+    const cursor = await syncBatch(env, scope);
+    return json({ ok: true, more: cursor.phase !== 'done', lastOk: cursor.lastOk });
   }
 
   // 原始记录查询（分页，返回小米原格式 JSON）

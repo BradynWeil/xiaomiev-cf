@@ -89,7 +89,8 @@ const STAGES = {
 const stageLabel = p => STAGES[p] || p || '未开始';
 const mm = 'YYYY-MM';
 let state = {
-  view: 'dashboard', views: null, records: [], source: '', cursor: null, bound: false, syncing: false,
+  view: 'dashboard', views: null, records: [], source: '', cursor: null, bound: false, syncing: null,
+  syncMore: {}, manualLastOk: '',
   config: { mapEnabled: true, mapProvider: 'tiles', replayEnabled: false, amapKeyConfigured: false }, geo: null,
   map: null, selectedTripId: '', tripFilter: 'all', tripDate: { y: 'all', m: 'all', d: 'all' },
   tripExpanded: new Set(),
@@ -248,6 +249,10 @@ function drawMileageChart(data) {
 
 async function loadViews() {
   const [views, s, cfg] = await Promise.all([api('/api/views'), api('/api/auth/status'), api('/api/config')]);
+  if (state.auth?.userId !== s.userId) {
+    state.syncMore = {};
+    state.manualLastOk = '';
+  }
   state.views = views; state.cursor = s.cursor; state.bound = s.bound; state.auth = s; state.config = cfg;
   if (!s.bound) state.extremes = null;
   updateTopSubtitle();
@@ -257,7 +262,8 @@ function updateTopSubtitle() {
   if (!el) return;
   if (state.syncing) { el.textContent = '同步中…'; return; }
   if (!state.bound) { el.textContent = '未登录，仅查看本地数据'; return; }
-  const lastSync = fmtSync(state.cursor?.lastOk || state.cursor?.lastRun);
+  const batchTime = state.cursor?.lastOk || state.cursor?.lastRun || '';
+  const lastSync = fmtSync(state.manualLastOk > batchTime ? state.manualLastOk : batchTime);
   el.textContent = lastSync === '—' ? '尚未同步' : `最后同步 ${lastSync.slice(5)}`;
 }
 
@@ -325,6 +331,7 @@ async function render() {
   if (nav) nav.classList.toggle('hidden', !isTab);
   const setBtn = $('#settingsBtn');
   if (setBtn) setBtn.classList.toggle('active', ['settings', 'records', 'about'].includes(v));
+  updateSyncControls();
   updateTopSubtitle();
   const c = $('#content');
   const st = V.status || {};
@@ -482,7 +489,7 @@ async function render() {
         infoCard('定时充电结束', st.scheduledEnd || '—'),
       ])}
       <p class="note page-note">状态颜色：绿色=已锁车/已关闭，橙色=已解锁/已打开/已开启；橙色数字为实时数据，其余为档位与时间等中性信息。</p>
-      <p class="note page-note">字段来自 refreshResults 的 iids 数组，每次同步刷新一次；仅展示含义已确认且有值的状态，可在设置页「原始记录」核对。</p>`;
+      <p class="note page-note">字段来自 refreshResults 的 iids 数组，仅展示含义已确认且有值的状态，可在设置页「原始记录」核对。</p>`;
     return;
   }
 
@@ -1015,19 +1022,27 @@ async function render() {
       <div class="card">
         <h3>同步设置</h3>
         <div class="info-grid">
-          ${infoCard('最后同步', lastSync)}
+          ${infoCard('最后批量同步', lastSync)}
           ${infoCard('当前阶段', stageLabel(s.cursor?.phase))}
           ${infoCard('原始记录', `${totalRecords} 条`)}
         </div>
         ${s.cursor?.lastError ? `<div class="banner err-banner inline-banner"><span>同步异常：${esc(s.cursor.lastError)}</span></div>` : ''}
-        <button id="syncNowBtn" class="btn primary btn-block" type="button" ${state.syncing ? 'disabled' : ''}>${state.syncing ? '同步中…' : '立即同步'}</button>
+        ${syncButton('all', 'primary btn-block')}
+        <div class="toolbar toolbar-fill">
+          ${syncButton('status')}
+          ${syncButton('trips')}
+        </div>
+        <div class="toolbar toolbar-fill">
+          ${syncButton('charges')}
+          ${syncButton('months')}
+        </div>
         <div class="toolbar toolbar-fill">
           <button id="openRecords" class="btn" type="button">原始记录浏览器</button>
           <button id="countsToggle" class="btn" type="button">${state.countsOpen ? '收起各接口记录' : `各接口原始记录（${(V.counts || []).length} 类）`}</button>
         </div>
         ${state.countsOpen ? `<div class="tag-row count-grid">${countTags || '<span class="muted">暂无原始记录</span>'}</div>` : ''}
         <details class="cursor-detail"><summary>同步游标详情</summary><pre class="json">${esc(JSON.stringify(s.cursor || {}, null, 2))}</pre></details>
-        <p class="note">Cron 每小时自动推进，按主键去重补拉缺失历史。</p>
+        <p class="note">定时同步每小时自动推进。手动同步历史数据时，按钮显示「继续」即可接着处理下一批。</p>
       </div>
 
       <div class="card">
@@ -1102,7 +1117,7 @@ async function render() {
       showLogin();
     };
     $('#manualBtn').onclick = openManualDialog;
-    $('#syncNowBtn').onclick = () => doSync();
+    $$('[data-sync-scope]').forEach(button => button.onclick = () => doSync(button.dataset.syncScope));
     $('#openRecords').onclick = async () => { state.view = 'records'; await render(); };
     $('#openAbout').onclick = async () => { state.view = 'about'; await render(); };
     $('#countsToggle').onclick = async () => { state.countsOpen = !state.countsOpen; await render(); };
@@ -1586,24 +1601,61 @@ async function importBackupFile(file) {
   }
 }
 
-async function doSync() {
-  const btn = $('#syncBtn');
-  if (!btn || state.syncing) return;
-  state.syncing = true;
-  btn.disabled = true;
-  btn.classList.add('spinning');
+const SYNC_LABELS = {
+  all: '批量同步',
+  status: '刷新实时车况',
+  trips: '同步行程',
+  charges: '同步充电',
+  months: '同步月度统计',
+};
+const VIEW_SYNC_SCOPE = { status: 'status', trips: 'trips', footprint: 'trips', charging: 'charges', efficiency: 'months' };
+
+function syncLabel(scope) {
+  if (state.syncing === scope) return '同步中…';
+  return (state.syncMore[scope] ? '继续' : '') + SYNC_LABELS[scope];
+}
+
+function syncButton(scope, classes = '') {
+  return `<button class="btn ${classes}" type="button" data-sync-scope="${scope}" ${state.syncing ? 'disabled' : ''}>${syncLabel(scope)}</button>`;
+}
+
+function updateSyncControls() {
+  const top = $('#syncBtn');
+  const scope = VIEW_SYNC_SCOPE[state.view] || 'all';
+  top.title = syncLabel(scope);
+  top.setAttribute('aria-label', top.title);
+  top.disabled = !!state.syncing;
+  top.classList.toggle('spinning', !!state.syncing);
+  $$('[data-sync-scope]').forEach(button => {
+    button.disabled = !!state.syncing;
+    button.textContent = syncLabel(button.dataset.syncScope);
+  });
+}
+
+async function doSync(scope = 'all') {
+  if (state.syncing) return;
+  state.syncing = scope;
+  updateSyncControls();
   updateTopSubtitle();
   try {
-    await api('/api/sync', { method: 'POST' });
-    toast('已推进一批同步');
+    const path = scope === 'all' ? '/api/sync' : `/api/sync/${scope}`;
+    const result = await api(path, { method: 'POST' });
+    state.syncMore[scope] = !!result.more;
+    if (result.lastOk) state.manualLastOk = result.lastOk;
+    if (scope === 'all' || scope === 'trips') {
+      state.geo = null;
+      state.extremes = null;
+    }
+    if (scope === 'all') toast('已推进一批同步');
+    else if (result.more) toast('已推进一批，可继续同步');
+    else toast(scope === 'status' ? '实时车况已刷新' : `${SYNC_LABELS[scope]}完成`);
     await loadViews();
     await render();
   } catch (e) {
     toast('同步失败：' + e.message);
   } finally {
-    state.syncing = false;
-    btn.disabled = false;
-    btn.classList.remove('spinning');
+    state.syncing = null;
+    updateSyncControls();
     updateTopSubtitle();
   }
 }
@@ -1615,7 +1667,7 @@ async function boot() {
     try { await api('/api/login', { method: 'POST', body: JSON.stringify({ username: $('#user').value.trim(), password: $('#pwd').value }) }); await enter(); }
     catch (err) { $('#loginErr').textContent = err.message; }
   };
-  $('#syncBtn').onclick = doSync;
+  $('#syncBtn').onclick = () => doSync(VIEW_SYNC_SCOPE[state.view] || 'all');
   $('#settingsBtn').onclick = () => { if (state.view !== 'settings') openSettings(); };
   $('#backBtn').onclick = async () => {
     if (state.view === 'records' || state.view === 'about') { state.view = 'settings'; await render(); return; }

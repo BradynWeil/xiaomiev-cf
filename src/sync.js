@@ -1,13 +1,19 @@
 // 增量同步引擎：按小米真实 ICCC 协议逐条原格式保存，自动补拉缺失历史
 // 单次执行受 Workers Free 限制（10ms CPU / 50 子请求），靠游标分步推进
 import {
-  api, decodeVid, refreshAuth, recoverAuthCandidates, loginDevice,
+  api, refreshAuth, recoverAuthCandidates, loginDevice,
   AuthExpiredError, profileOf,
 } from './xiaomi.js';
 import { saveRaw, saveRawBatch, exists, getState, setState, loadAuth, saveAuth, saveVehicle } from './store.js';
 import { SYNC_BATCH } from './constants.js';
 
 const CURSOR_KEY = 'sync_cursor';
+export const MANUAL_SYNC_PHASES = Object.freeze({
+  status: 'status',
+  trips: 'trip_days',
+  charges: 'charge_months',
+  months: 'months',
+});
 const emptyCursor = () => ({
   phase: 'cars', vid: '', months: [], monthIdx: 0,
   chargeMonths: [], chargeIdx: 0, doneChargeMonths: [],
@@ -19,9 +25,7 @@ const emptyCursor = () => ({
 // 行程明细（trip/list、trip/detail、trip/track）小米服务端仅保留近 365 天，更早日期返回空
 const TRIP_DETAIL_RETENTION_DAYS = 365;
 
-async function validAuth(env, skipRefresh = false) {
-  let auth = await loadAuth(env.DB, env.AUTH_SECRET);
-  if (!auth) throw new Error('未绑定小米账号，请先在设置页扫码登录');
+async function validAuth(env, auth, skipRefresh) {
   if (skipRefresh) return auth;
   // 优先静默续期；passToken 因其他端登录被顶掉时，保留现有 serviceToken 继续尝试
   try {
@@ -85,10 +89,18 @@ function activeDaysFromStats(monthRows) {
   return out;
 }
 
+async function loadActiveDays(db, vid) {
+  const query = db.prepare("SELECT raw_json FROM raw_records WHERE source='queryMonthStats'" +
+    (vid ? ' AND (vid = ? OR vid IS NULL)' : ''));
+  const rows = await (vid ? query.bind(vid) : query).all();
+  return activeDaysFromStats((rows.results || []).map(r => JSON.parse(r.raw_json)));
+}
+
 // 用给定凭据推进一批同步；每次从数据库读取最新游标，便于 401 恢复时安全重试
-async function runWith(env, auth) {
+async function runWith(env, auth, scope, key, account) {
   const db = env.DB;
-  const cur = await getState(db, CURSOR_KEY, emptyCursor());
+  let cur = await getState(db, key, emptyCursor());
+  if (scope && (cur.account !== account || cur.phase === 'done')) cur = emptyCursor();
   let steps = 0;
   const budget = () => steps < SYNC_BATCH;
   const commit = async (phase) => {
@@ -97,7 +109,8 @@ async function runWith(env, auth) {
     cur.lastError = null;
     cur.lastOk = now; // 最近一次成功同步时间（失败不覆盖）
     cur.lastRun = now;
-    await setState(db, CURSOR_KEY, cur);
+    if (scope) cur.account = account;
+    await setState(db, key, cur);
     return cur;
   };
 
@@ -114,7 +127,14 @@ async function runWith(env, auth) {
     if (!vids.length) throw new Error('账号下未找到车辆');
     cur.vid = vids[0];
     steps += 2;
-    return await commit('months');
+    if (!scope) return await commit('months');
+    cur.phase = MANUAL_SYNC_PHASES[scope];
+    if (scope === 'trips') {
+      const recent = Array.from({ length: 7 }, (_, index) => cstDay(-index));
+      const cutoff = cstDay(-TRIP_DETAIL_RETENTION_DAYS);
+      const active = await loadActiveDays(db, cur.vid);
+      cur.activeDays = [...new Set([...recent, ...active.filter(day => day >= cutoff)])].sort().reverse();
+    }
   }
 
   const vid = cur.vid;
@@ -124,31 +144,34 @@ async function runWith(env, auth) {
     const resp = await api.getTripMonths(auth, vid);
     await saveRaw(db, 'queryTripMonths', resp.data || resp, vid);
     cur.months = expandTripMonths(resp?.data?.list);
+    if (scope) cur.months.reverse();
     cur.monthIdx = 0;
     steps += 2;
-    return await commit('month_stats');
+    if (!scope) return await commit('month_stats');
+    cur.phase = 'month_stats';
   }
 
   // 阶段 3：逐月补拉月度统计（每日里程、能耗、智驾）
   if (cur.phase === 'month_stats') {
     while (budget() && cur.monthIdx < cur.months.length) {
       const month = cur.months[cur.monthIdx++];
-      if (!(await exists(db, 'queryMonthStats', month))) {
+      if (scope) steps++;
+      const refreshLatest = scope === 'months' && month === cur.months[0];
+      if (refreshLatest || !(await exists(db, 'queryMonthStats', month))) {
         const resp = await api.getMonthStats(auth, vid, month);
         if (resp?.data) {
           await saveRaw(db, 'queryMonthStats', { month, ...resp.data }, vid);
           cur.records++;
         }
-        steps++;
+        if (!scope) steps++;
       }
     }
-    if (cur.monthIdx >= cur.months.length) {
-      const rows = await db.prepare("SELECT raw_json FROM raw_records WHERE source='queryMonthStats'").all();
-      const active = activeDaysFromStats((rows.results || []).map(r => JSON.parse(r.raw_json)));
-      cur.activeDays = [...new Set([...active, ...recentDays(7)])].sort();
-      cur.dayIdx = 0;
-    }
-    return await commit(cur.monthIdx < cur.months.length ? 'month_stats' : 'data_page');
+    if (cur.monthIdx < cur.months.length) return await commit('month_stats');
+    if (scope) return await commit('done');
+    const active = await loadActiveDays(db);
+    cur.activeDays = [...new Set([...active, ...recentDays(7)])].sort();
+    cur.dayIdx = 0;
+    return await commit('data_page');
   }
 
   // 阶段 4：总览统计 + 停车位
@@ -172,41 +195,67 @@ async function runWith(env, auth) {
     cur.chargeIdx = 0;
     cur.doneChargeMonths = [];
     steps += 2;
-    return await commit('charges');
+    if (!scope) return await commit('charges');
+    cur.phase = 'charges';
   }
 
   // 阶段 6：逐月补拉充电记录（一次可返回多个月，逐条原格式保存）
   if (cur.phase === 'charges') {
     while (budget() && cur.chargeIdx < cur.chargeMonths.length) {
       const month = cur.chargeMonths[cur.chargeIdx++];
-      if (cur.doneChargeMonths.includes(month) || (await exists(db, 'charge/month', month))) continue;
+      if (scope) steps++;
+      const refreshLatest = scope === 'charges' && month === cur.chargeMonths[0];
+      if (cur.doneChargeMonths.includes(month) || (!refreshLatest && await exists(db, 'charge/month', month))) continue;
       const resp = await api.getChargeList(auth, vid, month, 1);
       for (const m of Array.isArray(resp?.data) ? resp.data : []) {
         if (!m?.month) continue;
-        await saveRaw(db, 'charge/month', m, vid);
-        cur.doneChargeMonths.push(m.month);
         if (Array.isArray(m.list)) {
           await saveRawBatch(db, 'charge/record', m.list, vid);
           cur.records += m.list.length;
         }
+        await saveRaw(db, 'charge/month', m, vid);
+        cur.doneChargeMonths.push(m.month);
       }
-      steps++;
+      if (!scope) steps++;
     }
-    return await commit(cur.chargeIdx < cur.chargeMonths.length ? 'charges' : 'status');
+    return await commit(cur.chargeIdx < cur.chargeMonths.length ? 'charges' : scope ? 'done' : 'status');
   }
 
   // 阶段 7：实时车况快照
   if (cur.phase === 'status') {
     const resp = await api.getRefreshResults(auth, vid);
+    if (scope && !resp?.data?.iids?.length) throw new Error('小米未返回实时车况');
     if (resp?.data) await saveRaw(db, 'refreshResults', resp.data, vid);
-    steps++;
-    return await commit('trip_days');
+    return await commit(scope ? 'done' : 'trip_days');
   }
 
   // 阶段 8：按月度统计中的活跃日逐日补拉行程列表
   if (!Array.isArray(cur.activeDays)) cur.activeDays = recentDays(7);
   if (!Array.isArray(cur.emptyDays)) cur.emptyDays = [];
   if (cur.phase === 'trip_days') {
+    if (scope === 'trips') {
+      // 优先处理最近七天，其余活跃日复用本地列表，继续补齐缺失的详情和轨迹。
+      const recentCutoff = cstDay(-6);
+      while (budget() && cur.dayIdx < cur.activeDays.length) {
+        const day = cur.activeDays[cur.dayIdx++];
+        const cached = day < recentCutoff && await db.prepare(
+          "SELECT raw_json FROM raw_records WHERE source='trip/list' AND biz_key=? AND (vid=? OR vid IS NULL)"
+        ).bind(day, vid).first();
+        if (cached) {
+          collectTripIds(cur, JSON.parse(cached.raw_json));
+        } else {
+          const resp = await api.getTripList(auth, vid, day, 1);
+          for (const row of Array.isArray(resp?.data) ? resp.data : []) {
+            await saveRaw(db, 'trip/list', row, vid);
+            collectTripIds(cur, row);
+          }
+        }
+        steps++;
+      }
+      cur.pendingTrips = [...new Set(cur.pendingTrips)];
+      if (cur.pendingTrips.length) return await commit('details');
+      return await commit(cur.dayIdx < cur.activeDays.length ? 'trip_days' : 'done');
+    }
     const cutoff = cstDay(-TRIP_DETAIL_RETENTION_DAYS);
     while (budget() && cur.dayIdx < cur.activeDays.length) {
       const day = cur.activeDays[cur.dayIdx++];
@@ -218,9 +267,7 @@ async function runWith(env, auth) {
         const list = Array.isArray(resp?.data) ? resp.data : [];
         for (const d of list) {
           await saveRaw(db, 'trip/list', d, vid);
-          for (const t of d?.carTripList || []) {
-            if (t?.tripId) cur.pendingTrips.push(String(t.tripId));
-          }
+          collectTripIds(cur, d);
         }
         // 超窗日期空响应即确认无明细，记入游标避免后续每次同步重复请求
         if (expired && !list.length) cur.emptyDays.push(day);
@@ -234,19 +281,22 @@ async function runWith(env, auth) {
   // 阶段 9：逐条补拉缺失的行程详情与轨迹
   if (cur.phase === 'details') {
     while (budget() && cur.pendingTrips.length) {
-      const tripId = cur.pendingTrips.shift();
+      const tripId = cur.pendingTrips[0];
+      if (scope) steps += 2;
       if (!(await exists(db, 'trip/detail', tripId))) {
         const d = await api.getTripDetail(auth, tripId, vid);
         if (d?.data) await saveRaw(db, 'trip/detail', { tripId, ...d.data }, vid);
-        steps++;
+        if (!scope) steps++;
       }
       if (!(await exists(db, 'trip/track', tripId))) {
         const t = await api.getTripTrack(auth, tripId, vid);
         if (t?.data) await saveRaw(db, 'trip/track', { tripId, ...t.data }, vid);
-        steps++;
+        if (!scope) steps++;
       }
+      cur.pendingTrips.shift();
     }
-    return await commit(cur.pendingTrips.length ? 'details' : 'done');
+    if (cur.pendingTrips.length) return await commit('details');
+    return await commit(scope && cur.dayIdx < cur.activeDays.length ? 'trip_days' : 'done');
   }
 
   // 完成态：下次触发时重回 cars，靠主键去重做增量检查
@@ -261,15 +311,21 @@ async function runWith(env, auth) {
   return cur;
 }
 
-async function markError(env, message) {
-  const cur = await getState(env.DB, CURSOR_KEY, emptyCursor());
+function collectTripIds(cur, row) {
+  for (const trip of row?.carTripList || []) {
+    if (trip?.tripId) cur.pendingTrips.push(String(trip.tripId));
+  }
+}
+
+async function markError(env, key, message) {
+  const cur = await getState(env.DB, key, emptyCursor());
   cur.lastError = String(message);
   cur.lastRun = new Date().toISOString();
-  await setState(env.DB, CURSOR_KEY, cur);
+  await setState(env.DB, key, cur);
 }
 
 // 401 恢复阶梯：按候选凭据依次重试当前同步，成功后保存新凭据
-async function recoverFrom401(env, current, original) {
+async function recoverFrom401(env, current, original, run) {
   let candidates = [];
   try {
     candidates = await recoverAuthCandidates(current, original);
@@ -278,7 +334,7 @@ async function recoverFrom401(env, current, original) {
     // Android 配置按公开实现要求先注册本会话独立设备
     if (profileOf(cand) === 'android') await loginDevice(cand);
     try {
-      const cur = await runWith(env, cand);
+      const cur = await run(cand);
       await saveAuth(env.DB, env.AUTH_SECRET, cand);
       return cur;
     } catch (e) {
@@ -289,21 +345,24 @@ async function recoverFrom401(env, current, original) {
   return null;
 }
 
-export async function syncStep(env, skipRefresh = false) {
+export async function syncStep(env, skipRefresh = false, scope = null) {
   const original = await loadAuth(env.DB, env.AUTH_SECRET);
   if (!original) throw new Error('未绑定小米账号，请先在设置页扫码登录');
-  const auth = await validAuth(env, skipRefresh);
+  const auth = await validAuth(env, original, skipRefresh);
+  const key = scope ? `sync_cursor_${scope}` : CURSOR_KEY;
+  const account = String(original.userId || original.xiaomiUserId || original.cUserId || '');
+  const run = credentials => runWith(env, credentials, scope, key, account);
   try {
-    return await runWith(env, auth);
+    return await run(auth);
   } catch (e) {
     if (!(e instanceof AuthExpiredError)) {
-      await markError(env, e.message || e);
+      await markError(env, key, e.message || e);
       throw e;
     }
-    const recovered = await recoverFrom401(env, auth, original);
+    const recovered = await recoverFrom401(env, auth, original, run);
     if (!recovered) {
       const msg = '小米登录态失效，自动恢复失败，请重新扫码';
-      await markError(env, msg);
+      await markError(env, key, msg);
       throw new Error(msg);
     }
     return recovered;

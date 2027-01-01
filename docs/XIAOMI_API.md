@@ -143,7 +143,16 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 
 Cron `0 * * * *` 每小时自动推进；手动 `/api/sync` 每次推进若干步。同步过程中遇到 401 会触发凭据恢复阶梯，成功后重试当前阶段并保存新凭据，游标不会丢失。
 
-**累计里程曲线（`/api/views` 的 `mileage`）**：`queryMonthStats` 的 `dayStats.dayMileages` 覆盖历史各自然日（含 0 里程日），逐日累加得到累计里程；当月月报尚未生成时，与实时总里程 `13.2.1` 存在差额，接口返回 `{ points: [[YYYY-MM-DD, 累计km]], statsThrough, current, today, tail }`，前端用 SVG 折线图展示，`tail` 以虚线连接到今日实时总里程。游标新增 `lastOk` 记录最近一次成功同步时间（失败不覆盖），页面「最后同步」优先展示 `lastOk || lastRun`。
+设置页和数据页右上角提供按项同步。各入口均使用 `POST`，绑定小米账号后可使用。每项用独立的 `sync_cursor_<项目>` 保存进度，返回 `{ ok, more, lastOk }`。当 `more` 为 `true` 时，再次触发可处理下一批。
+
+| 入口 | 同步范围 |
+| --- | --- |
+| `/api/sync/status` | 当次请求获取并保存实时车况快照 |
+| `/api/sync/trips` | 刷新北京时间近 7 天的行程列表，结合已入库月报中的保留期内活跃日，补齐行程列表、详情和轨迹 |
+| `/api/sync/charges` | 刷新最新有记录的充电月份，分批补拉缺失月份 |
+| `/api/sync/months` | 刷新最新月报，分批补拉缺失月报 |
+
+**累计里程曲线（`/api/views` 的 `mileage`）**：`queryMonthStats` 的 `dayStats.dayMileages` 覆盖历史各自然日（含 0 里程日），逐日累加得到累计里程；当月月报尚未生成时，与实时总里程 `13.2.1` 存在差额，接口返回 `{ points: [[YYYY-MM-DD, 累计km]], statsThrough, current, today, tail }`，前端用 SVG 折线图展示，`tail` 以虚线连接到今日实时总里程。游标的 `lastOk` 记录最近一次成功同步时间，失败时保留。设置页「最后批量同步」优先展示批量游标的 `lastOk || lastRun`。
 
 **行程之最（前端 `/api/extremes`）**：基于全部 `trip/detail` 用 SQL `json_extract` 仅取起止时间、里程、时长、均速、最高速、能耗（`tripEnergyConsumption`）、驾驶评分（`drivingPerformance`）与起终点，计算单次最远 / 最近 / 最久 / 最短、最早 / 最晚出发与抵达（时刻 HH:mm，非日期）、最高速度、最快 / 最慢均速、单次能耗最高 / 最低、百公里最费 / 最省（`energy / (mileage/1000) × 100`，仅统计 ≥1km 行程）、安全 / 节能 / 智能最高分，并返回对应 `tripId` 供点击跳转行程。最高速度仅统计里程 ≥ 10 km 的行程，过滤短途 GPS 瞬时跳变（无符合条件行程时回退全量）。
 
