@@ -63,6 +63,23 @@ docker compose ps
 
 从 Cloudflare 迁移时，可先在旧实例的「设置 → 备份与数据」导出，再在 Docker 实例导入行程等原始记录，并重新绑定小米账号。管理账号和同步设置可在新实例中重新配置。
 
+#### 接入已有 Docker 网络
+
+在部署服务器上用 `docker network ls` 找到网络名，在项目的 `.env` 中添加以下两项：
+
+```dotenv
+DOCKER_NETWORK_EXTERNAL=true
+DOCKER_NETWORK_NAME=你的网络名
+```
+
+在项目根目录应用配置：
+
+```bash
+docker compose up -d
+```
+
+如果同一网络里有反向代理容器，后端地址填 `http://xiaomiev-cf:8080`。可在服务器上用 `docker network inspect 你的网络名` 确认项目容器已经接入。
+
 ### Cloudflare 前置条件
 
 - 一个 Cloudflare 账号（免费套餐即可），已开通 Workers 与 D1。
